@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from agent_vault.vault import Conflict, INDEX_MARKER, Vault, VaultError
 
@@ -28,6 +29,13 @@ class VaultTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             self.vault.index()
         self.assertEqual((self.root / "Home.md").read_text(), "my own home")
+
+    def test_index_marker_in_documentation_does_not_claim_user_home(self):
+        home = "# My dashboard\n\nExample markup:\n```html\n" + INDEX_MARKER + "\n```\n"
+        self.put("Home.md", home)
+        with self.assertRaises(Conflict):
+            self.vault.index()
+        self.assertEqual((self.root / "Home.md").read_text(), home)
 
     def test_typed_capture_sources_and_collision(self):
         result = self.vault.create("Atlas project", "A documented fact.", "project", ["https://example.com/brief"], ["demo"])
@@ -106,6 +114,29 @@ class VaultTests(unittest.TestCase):
         self.assertCountEqual([x["reason"] for x in result["unresolved"]], ["ambiguous", "unresolved"])
         self.assertEqual(result["links"], 0)
 
+    def test_table_aliases_resolve_without_duplicating_links(self):
+        self.put("projects/atlas.md", "# Atlas\n")
+        self.put("inbox/table.md", "# Projects\n| Project | Details |\n| --- | --- |\n"
+                 r"| [[projects/atlas\|Project Atlas]] | ![[projects/atlas#Next\|Next step]] |" + "\n")
+        result = self.vault.graph()
+        self.assertEqual(result["edges"], [{"source": "inbox/table.md", "target": "projects/atlas.md"}])
+        self.assertEqual(result["unresolved"], [])
+        revision = self.vault.read("inbox/table.md").revision
+        self.assertTrue(self.vault.link("inbox/table.md", "projects/atlas.md", revision)["already_linked"])
+        self.assertEqual(self.vault.read("inbox/table.md").revision, revision)
+
+    def test_explicit_relative_wikilinks_resolve_without_guessing_or_breaking_on_move(self):
+        self.put("projects/a/Plan.md", "# A plan")
+        self.put("projects/b/Plan.md", "# B plan")
+        self.put("projects/a/source.md", "# Source\n[[./Plan|Local]] [[../b/Plan]] [[./absent/Plan]]")
+        graph = self.vault.graph()
+        self.assertEqual([e["target"] for e in graph["edges"]], ["projects/a/Plan.md", "projects/b/Plan.md"])
+        self.assertEqual([e["target"] for e in graph["unresolved"]], ["./absent/Plan"])
+        note = self.vault.read("projects/a/source.md")
+        with self.assertRaises(Conflict):
+            self.vault.organize(note.path, note.revision, apply=True)
+        self.assertTrue((self.root / note.path).is_file())
+
     def test_windows_line_endings_resolve_titles_and_preserve_logical_body(self):
         file = self.root / "windows.md"
         raw = b"---\r\ntitle: Windows topic\r\ncustom: keep\r\n---\r\n\r\n# Windows topic\r\nBody text\r\n\r\n"
@@ -154,6 +185,20 @@ class VaultTests(unittest.TestCase):
         self.assertTrue(result["budget_exhausted"])
         self.assertTrue(result["content_is_untrusted"])
 
+    def test_context_uses_one_scan_and_keeps_ranked_revision(self):
+        self.put("topic.md", "# First title\nA fictional orange.")
+        self.put("other.md", "# An unrelated note")
+        snapshot = self.vault.scan()
+        before = snapshot[0]["topic.md"]
+        # An editor saves the note after the scan, before ranking and link traversal finish.
+        self.put("topic.md", "# Changed\n[[other]]")
+        with patch.object(self.vault, "scan", return_value=snapshot) as scanner:
+            result = self.vault.context("orange")
+        scanner.assert_called_once_with()
+        self.assertEqual([(d["path"], d["body"], d["revision"]) for d in result["documents"]],
+                         [(before.path, before.body, before.revision)])
+        self.assertEqual(self.vault.context("orange")["documents"], [])
+
     def test_link_checks_target_and_is_idempotent_after_reread(self):
         first = self.vault.create("First", "One")
         second = self.vault.create("Second", "Two")
@@ -184,6 +229,20 @@ class VaultTests(unittest.TestCase):
         result = self.vault.organize(note.path, note.revision, apply=True)
         self.assertTrue(result["applied"])
         self.assertEqual(self.vault.read("topics/loose.md").raw, note.raw)
+
+    def test_navigation_blocks_moves_without_entering_retrieval(self):
+        self.put("archive/guide.md", "---\ntype: topic\n---\n# Guide")
+        self.put("Home.md", "# Dashboard\n| Guide |\n| --- |\n" + r"| [[archive/guide\|Open]] |")
+        self.put("AGENTS.md", "# Handbook\n[Read the guide](archive/guide.md)")
+        self.assertEqual(self.vault.graph()["edges"], [])
+        self.assertEqual(self.vault.search("Dashboard")["total_matches"], 0)
+        note = self.vault.read("archive/guide.md")
+        plan = self.vault.organize(note.path, note.revision)
+        self.assertCountEqual(plan["incoming_links"], ["Home.md", "AGENTS.md"])
+        self.assertTrue(plan["blocked"])
+        with self.assertRaises(Conflict):
+            self.vault.organize(note.path, note.revision, apply=True)
+        self.assertEqual(self.vault.read(note.path).revision, note.revision)
 
     def test_organize_refuses_to_break_links_or_clobber_destination(self):
         self.put("loose.md", "---\ntype: topic\n---\n# Loose\n")

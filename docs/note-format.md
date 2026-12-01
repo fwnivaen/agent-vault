@@ -33,4 +33,8 @@ A fictional project for organizing a team's documentation.
 
 Relationships live in the body. Prefer full vault-relative wikilinks (`[[projects/atlas]]`) so duplicate basenames do not become ambiguous. Short names may resolve by unique filename, title or alias. Inline Markdown note links are relative to the containing note and should end in `.md`; URL-encode spaces. Heading/block suffixes resolve to their parent note; the heading or block itself is not validated.
 
+An explicit `./` or `../` wikilink is relative to its source note; if that exact path is absent, Agent Vault does not guess by basename. Both an ordinary display alias (`[[projects/atlas|Project Atlas]]`) and an [Obsidian table alias](https://help.obsidian.md/advanced-syntax) (`[[projects/atlas\|Project Atlas]]`) point to the same note.
+
 Generated Home.md is a navigation aid, excluded from the knowledge graph to avoid making every note appear connected. Generated AGENTS.md is working guidance and is also excluded. Hidden folders, including `.obsidian`, `.git` and `.agent-vault`, are excluded from scanning.
+
+The root Home and AGENTS files remain excluded from retrieval whether generated or user-authored. Move previews do check their outgoing links and refuse changes that could break navigation. A user-owned Home file mentioning the index marker in an example is preserved: only the exact marker on the first line identifies a generated map.

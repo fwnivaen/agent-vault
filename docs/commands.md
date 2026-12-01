@@ -27,4 +27,4 @@ Capture from a file:
 agent-vault --vault /path/to/memory capture --type source --title "Workshop notes" --body-file workshop.md --source "workshop-2026-11-08"
 ```
 
-Context includes sources, revisions, link distance, per-note truncation and diagnostics. The body budget excludes metadata/JSON overhead, and lexical search is not a guarantee that every relevant note was found. Agents should inspect the returned documents and diagnostics before making claims.
+Context includes sources, revisions, link distance, per-note truncation and diagnostics. Each call reads the notes once and uses those bytes for ranking, link traversal and returned content. A subsequent call picks up later edits; the filesystem as a whole is not locked during the scan. The body budget excludes metadata/JSON overhead, and lexical search is not a guarantee that every relevant note was found. Agents should inspect the returned documents and diagnostics before making claims.
