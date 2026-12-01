@@ -98,7 +98,7 @@ A common host configuration shape is:
   "mcpServers": {
     "agent-vault": {
       "command": "/absolute/path/to/agent-vault/.venv/bin/agent-vault",
-      "args": ["--vault", "/absolute/path/to/my-memory", "serve", "--allow-write"]
+      "args": ["--vault", "/absolute/path/to/my-memory", "serve"]
     }
   }
 }

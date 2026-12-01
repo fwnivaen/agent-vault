@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+from itertools import chain
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -23,7 +24,7 @@ FOLDERS = {"note": "inbox", "person": "people", "project": "projects",
            "topic": "topics", "decision": "decisions", "source": "sources", "task": "tasks"}
 MAX_NOTE_BYTES = 1_000_000
 INDEX_MARKER = "<!-- agent-vault:generated-index -->"
-RESERVED = {"Home.md", "AGENTS.md"}
+RESERVED_NAMES = {"home.md", "agents.md"}  # casefolded, root-relative navigation and guidance
 AGENT_GUIDE = """# Working with this vault
 
 This is portable Markdown memory, usable by any agent with authorized file access.
@@ -151,7 +152,7 @@ class Vault:
         p = PurePosixPath(relative)
         if (p.is_absolute() or p.as_posix() != relative or any(s.startswith(".") or ":" in s for s in p.parts)
                 or p.suffix.lower() != ".md" or
-                (not managed and relative.casefold() in {name.casefold() for name in RESERVED})):
+                (not managed and relative.casefold() in RESERVED_NAMES)):
             raise VaultError("Path must be a visible .md file inside the vault; Home and AGENTS are reserved")
         path = self.root.joinpath(*p.parts)
         for part in [path, *path.parents]:
@@ -209,7 +210,10 @@ class Vault:
         return {"vault": str(vault.root), "folders": list(FOLDERS.values()), "existing_notes_preserved": True}
 
     def read(self, path: str) -> Note:
-        file = self._path(path)
+        return self._read_note(path)
+
+    def _read_note(self, path: str, *, managed: bool = False) -> Note:
+        file = self._path(path, managed=managed)
         if not file.is_file():
             raise VaultError(f"Note not found: {path}")
         if file.stat().st_size > MAX_NOTE_BYTES:
@@ -226,7 +230,7 @@ class Vault:
                              not (Path(folder) / d).is_symlink())
             for filename in sorted(files):
                 relative = (Path(folder) / filename).relative_to(self.root).as_posix()
-                if filename.startswith(".") or not filename.lower().endswith(".md") or relative in RESERVED:
+                if filename.startswith(".") or not filename.lower().endswith(".md") or relative.casefold() in RESERVED_NAMES:
                     continue
                 try:
                     notes[relative] = self.read(relative)
@@ -299,7 +303,8 @@ class Vault:
     @staticmethod
     def _links(note: Note) -> list[tuple[str, str]]:
         text = prose(note.body)
-        links = [("wiki", m[1].split("|", 1)[0].strip())
+        # Obsidian tables escape an alias pipe; that backslash is not part of the path.
+        links = [("wiki", re.split(r"\\?\|", m[1], maxsplit=1)[0].strip())
                  for m in re.finditer(r"!?\[\[([^\]\n]+)\]\]", text)]
         links.extend(("markdown", m[1].strip("<>")) for m in
                      re.finditer(r"(?<!!)\[[^\]\n]*\]\(([^)\s]+)\)", text))
@@ -314,8 +319,12 @@ class Vault:
             if not target.lower().endswith(".md"):
                 return None, None  # External pages and attachments are not knowledge notes.
             target = posixpath.normpath(posixpath.join(posixpath.dirname(source), target))
-        elif not target.lower().endswith(".md"):
-            target += ".md"
+        else:
+            if not target.lower().endswith(".md"):
+                target += ".md"
+            if target.startswith(("./", "../")):
+                resolved = posixpath.normpath(posixpath.join(posixpath.dirname(source), target))
+                return (resolved, None) if resolved in notes else (None, "unresolved")
         if target in notes:
             return target, None
         if style == "wiki" and "/" not in target:
@@ -331,8 +340,12 @@ class Vault:
 
     def graph(self) -> dict:
         notes, issues = self.scan()
+        return self._graph(notes, issues)
+
+    def _graph(self, notes: dict[str, Note], issues: list[dict], *, navigation: tuple[Note, ...] = ()) -> dict:
         edges, unresolved = set(), []
-        for path, note in notes.items():
+        for note in chain(notes.values(), navigation):
+            path = note.path
             for style, target in self._links(note):
                 resolved, problem = self._resolve(notes, path, style, target)
                 if resolved:
@@ -343,13 +356,22 @@ class Vault:
                 "edges": [{"source": a, "target": b} for a, b in sorted(edges)],
                 "unresolved": unresolved, "issues": issues}
 
-    def search(self, query: str, limit: int = 10) -> dict:
+    @staticmethod
+    def _query_terms(query: str) -> set[str]:
         if not isinstance(query, str) or not query.strip():
             raise VaultError("Search needs a nonempty query")
+        return set(re.findall(r"\w+", query.casefold()))
+
+    def search(self, query: str, limit: int = 10) -> dict:
+        terms = self._query_terms(query)
         if not 1 <= limit <= 100:
             raise VaultError("Limit must be between 1 and 100")
         notes, issues = self.scan()
-        terms = set(re.findall(r"\w+", query.casefold()))
+        matches = self._rank(notes, terms)
+        return {"matches": matches[:limit], "total_matches": len(matches), "issues": issues}
+
+    @staticmethod
+    def _rank(notes: dict[str, Note], terms: set[str]) -> list[dict]:
         matches = []
         for note in notes.values():
             title, body = note.title.casefold(), note.body.casefold()
@@ -360,13 +382,16 @@ class Vault:
                 hit.update(score=score, excerpt=" ".join(note.body.split())[:280])
                 matches.append(hit)
         matches.sort(key=lambda n: (-n["score"], n["path"]))
-        return {"matches": matches[:limit], "total_matches": len(matches), "issues": issues}
+        return matches
 
     def context(self, query: str, depth: int = 1, max_chars: int = 16000, limit: int = 5) -> dict:
         if not 0 <= depth <= 3 or not 500 <= max_chars <= 100000 or not 1 <= limit <= 20:
             raise VaultError("Use depth 0..3, max_chars 500..100000 and limit 1..20")
-        hits = self.search(query, limit)["matches"]
-        graph = self.graph()
+        terms = self._query_terms(query)
+        # Use the same bytes for ranking, links, displayed text and revisions within this result.
+        notes, issues = self.scan()
+        hits = self._rank(notes, terms)[:limit]
+        graph = self._graph(notes, issues)
         neighbors = {n["path"]: set() for n in graph["notes"]}
         for edge in graph["edges"]:
             neighbors[edge["source"]].add(edge["target"])
@@ -378,7 +403,7 @@ class Vault:
             if path in seen:
                 continue
             seen.add(path)
-            note = self.read(path)
+            note = notes[path]
             chunk = note.body[:remaining]
             documents.append({**note.summary(), "distance": distance, "body": chunk,
                               "truncated": len(chunk) < len(note.body)})
@@ -415,17 +440,27 @@ class Vault:
             if kind not in FOLDERS:
                 raise VaultError("Unknown note type; edit its frontmatter before organizing")
             destination = f"{FOLDERS[kind]}/{Path(path).name}"
-            graph = self.graph()
+            notes, issues = self.scan()
+            # Home and AGENTS stay out of retrieval, but their links must survive a move too.
+            navigation = []
+            for filename in sorted(p.name for p in self.root.iterdir() if p.name.casefold() in RESERVED_NAMES):
+                try:
+                    navigation.append(self._read_note(filename, managed=True))
+                except (VaultError, OSError) as exc:
+                    issues.append({"path": filename, "error": str(exc)})
+            graph = self._graph(notes, issues, navigation=tuple(navigation))
             incoming = [e["source"] for e in graph["edges"] if e["target"] == path and e["source"] != path]
-            relative_links = [t for style, t in self._links(note) if style == "markdown" and
-                              not external_link(t) and not t.startswith("#")]
+            relative_links = [t for style, t in self._links(note)
+                              if ((style == "markdown" and not external_link(t) and not t.startswith("#"))
+                                  or (style == "wiki" and unquote(t).startswith(("./", "../"))))]
             # Moving could turn unresolved short links into valid links, so report these too.
             ambiguous_incoming = [u for u in graph["unresolved"] if
                                   Path(unquote(u["target"]).split("#", 1)[0]).stem.casefold()
-                                  in {Path(path).stem.casefold(), note.title.casefold()}]
+                                  in {Path(path).stem.casefold(), note.title.casefold(),
+                                      *(a.casefold() for a in note.metadata.get("aliases", []))}]
             blocked = bool(incoming or relative_links or ambiguous_incoming or graph["issues"])
             plan = {"source": path, "destination": destination, "change_needed": path != destination,
-                    "incoming_links": incoming, "relative_links": relative_links,
+                    "incoming_links": incoming, "ambiguous_incoming": ambiguous_incoming, "relative_links": relative_links,
                     "blocked": blocked, "issues": graph["issues"], "applied": False}
             if not apply or path == destination:
                 return plan
@@ -466,8 +501,10 @@ class Vault:
     def index(self) -> dict:
         with self._writer():
             path = self._path("Home.md", managed=True)
-            if path.exists() and INDEX_MARKER not in path.read_text(encoding="utf-8"):
-                raise Conflict("Existing Home.md is user-owned; it was preserved")
+            if path.exists():
+                with path.open(encoding="utf-8") as existing:
+                    if existing.readline().rstrip("\r\n") != INDEX_MARKER:
+                        raise Conflict("Existing Home.md is user-owned; it was preserved")
             notes, issues = self.scan()
             lines = [INDEX_MARKER, "# Knowledge map", "", "Generated from the current Markdown notes.", ""]
             for kind in FOLDERS:
