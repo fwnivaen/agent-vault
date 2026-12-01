@@ -6,8 +6,6 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB)
 [![MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-A project by [Nivaen Giritharan](https://github.com/fwnivaen).
-
 Agent Vault gives people and agents a shared place to keep knowledge: ordinary `.md` files with sources, typed metadata and explicit relationships. One agent can capture a decision; another can retrieve its project, people and supporting sources later. Open the same folder in Obsidian to browse the notes and graph.
 
 Use it from any agent with filesystem/terminal access, or connect an MCP-compatible host. The core needs no model account or API key. **This is a standalone project, independent of Jarvis.**

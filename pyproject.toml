@@ -9,7 +9,6 @@ description = "Portable, connected Markdown memory for any agent, with optional 
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-authors = [{name = "Nivaen Giritharan"}]
 dependencies = ["PyYAML>=6.0.2,<7", "filelock>=3.16,<4"]
 keywords = ["obsidian", "markdown", "knowledge-graph", "agent-memory", "mcp"]
 classifiers = ["Programming Language :: Python :: 3", "Operating System :: OS Independent"]
